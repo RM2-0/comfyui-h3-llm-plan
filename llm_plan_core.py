@@ -103,7 +103,7 @@ _ROLE = """参考图使用方式：
 _FIELD = "本段从上一段最后一帧继续，0.0s 不重新开场；接缝不切镜、不回放、不重复；无对白、无字幕、无文字。"
 
 
-SEG_SYS = """你是 30 秒提示词的第二窗口边界选择器。H3-MC 每段约 17.2s（17s 栅格），窗口2 在 17.2s 接缝，但窗口2 的提示词要从 14.0s 的事件开始，提前约 3.2s 作为重叠，避免接缝回滚。
+SEG_SYS = """你是 30 秒提示词的第二窗口边界选择器。H3-MC 每段按 17.0s 采样（413f），Geiru drop 剪掉末 17 帧，实际交付首段 396f = 16.5s 接缝；窗口2 的提示词要从 14.0s 的事件开始，提前 2.5s 作为重叠，避免接缝回滚。
 只能从候选列表中选择一个“窗口2提示词起点锚点”，不能改写、不能创作。选择“起点时间在 13.5–14.5s 的候选（目标 14.0s）”；不要选 10s 的 Beat 开头，也不要选 17s 或 20s 的事件。
 只输出 JSON：{"index": 整数, "reason": "中文一句"}。"""
 
@@ -129,9 +129,10 @@ def _event_candidates(text, low=10.0):
 
 def segment_prompt(text, model=None, host=None):
     """Choose the 14.0s overlap anchor with 9B, then cut the original prompt deterministically.
-    H3-MC uses a 17s window (17.2s on the 24fps grid); starting part2 at 14s gives
-    a 3.2s prompt-overlap before the 17.2s seam. Does not rewrite any action text.
-    Returns (part1, part2, plan)."""
+    H3-MC samples a 17.0s window (413f on the 24fps grid); Geiru drop trims the
+    last 17 frames, so the delivered first clip is 396f = 16.5s. Starting part2
+    at 14.0s gives a 2.5s prompt-overlap before the 16.5s seam. Does not rewrite
+    any action text. Returns (part1, part2, plan)."""
     model = model or "s1gnature/qwen3.5-uncensored:9b-q4_k_m"
     host = host or "http://127.0.0.1:11435"
     cands = _event_candidates(text)
@@ -162,7 +163,8 @@ def segment_prompt(text, model=None, host=None):
     part1, part2 = text[:pos], text[pos:]
     if not part1.strip() or not part2.strip():
         raise ValueError("LLM segment produced empty part")
-    plan.update({"cut_time": 14.0, "h3_window": 17.0, "seam_time": 17.2,
+    plan.update({"cut_time": 14.0, "h3_window": 17.0, "seam_time": 16.5,
+                 "trim_frames": 17, "delivered_first_frames": 396,
                  "anchor": anchor, "anchor_seconds": s,
                  "anchor_index": idx, "char_pos": pos, "part1_chars": len(part1),
                  "part2_chars": len(part2), "candidates": len(cands)})
