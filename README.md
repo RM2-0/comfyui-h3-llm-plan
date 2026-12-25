@@ -2,6 +2,7 @@
 
 ComfyUI nodes for MiniMax H3 long-video continuity:
 
+- `H3LLMSegmentPlan` — local 9B model selects the 16.5s boundary from time-coded candidates; code deterministically splits the single 30s prompt into Part1/Part2 (no marker).
 - `H3LLMContinuityPlan` — local Ollama LLM plans the second-window prompt (conservative start-state normalization; deterministic gates; never rewrites shots).
 - `H3UNETLoaderGate` — loads the H3 UNET only after the LLM plan signal, so the plan runs on the full GPU before H3 occupies VRAM.
 
