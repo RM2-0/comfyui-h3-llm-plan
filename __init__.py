@@ -62,7 +62,7 @@ class H3LLMContinuityPlan:
 
 
 class H3LLMSegmentPlan:
-    """Choose the 16.5s window boundary with the local 9B model, then split the
+    """Choose the 14.0s overlap anchor with the local 9B model, then split the
     original single prompt deterministically into Part1/Part2 (no marker needed)."""
     @classmethod
     def INPUT_TYPES(cls):

@@ -63,7 +63,23 @@ def plan_text(text, model=None, host=None):
         if cr and idx == cr[0] - 1: out_lines.append(_FIELD)
         if idx in delete: continue
         out_lines.append(line)
-    out = "\n".join(out_lines) + "\n"
+    # Post-fix: some small-model plans only replace parts of the [Continuation]
+    # block and leave "画布表面进入画中世界"/"本段开场就是 Part 1 最后" in place.
+    # Strip those residual start-state lines deterministically; never touch shots.
+    _fixed = []
+    for line in out_lines:
+        if re.match(r"^\[Shot \d+\]", line):
+            _fixed.append(line); continue
+        if (line.startswith("[Continuation]") or "从画布表面进入画中世界" in line
+                or "本段开场就是 Part 1 最后" in line or "继续穿过画框" in line or "油彩薄膜" in line):
+            _fixed.append(_FIELD)
+            continue
+        # Remove residual first-scene parentheticals (e.g. "（深灰极简美术馆，…）")
+        # that a small model may leave inside an otherwise normalized sentence.
+        line = re.sub(r"（[^）]*(?:美术馆|gallery)[^）]*）", "", line)
+        line = re.sub(r"\([^)]*(?:美术馆|gallery)[^)]*\)", "", line)
+        _fixed.append(line)
+    out = "\n".join(_fixed) + "\n"
     def shots(t): return [l for l in t.splitlines() if re.match(r"^\[Shot \d+\]", l)]
     checks = {
         "shots_identical": shots(text) == shots(out),
@@ -71,6 +87,7 @@ def plan_text(text, model=None, host=None):
         "no_first_frame_term": "唯一首帧图" not in out and "是唯一首帧图" not in out,
         "no_zero_opening": "0.0s 构图从它开始" not in out,
         "no_old_continuation": "本段开场就是 Part 1 最后" not in out,
+        "no_canvas_entry": "从画布表面进入画中世界" not in out and "继续穿过画框" not in out and "油彩薄膜" not in out,
         "has_continuation": any(x in out for x in ["上一段", "上一帧"]),
     }
     bad = [k for k, v in checks.items() if not v]
@@ -84,3 +101,69 @@ def plan_text(text, model=None, host=None):
 _ROLE = """参考图使用方式：
 <Picture 1> 仅作为人物外观与画风参考，不是本段首帧；不要取参考图的背景或构图。本段从上一段最后一帧继续；不重新开场、不回放、不重新入画。"""
 _FIELD = "本段从上一段最后一帧继续，0.0s 不重新开场；接缝不切镜、不回放、不重复；无对白、无字幕、无文字。"
+
+
+SEG_SYS = """你是 30 秒提示词的第二窗口边界选择器。H3-MC 每段约 17.2s（17s 栅格），窗口2 在 17.2s 接缝，但窗口2 的提示词要从 14.0s 的事件开始，提前约 3.2s 作为重叠，避免接缝回滚。
+只能从候选列表中选择一个“窗口2提示词起点锚点”，不能改写、不能创作。选择“起点时间在 13.5–14.5s 的候选（目标 14.0s）”；不要选 10s 的 Beat 开头，也不要选 17s 或 20s 的事件。
+只输出 JSON：{"index": 整数, "reason": "中文一句"}。"""
+
+
+def _event_candidates(text, low=10.0):
+    """Extract candidate window-2 start anchors from time-coded events. Returns
+    [(seconds, anchor_text)]. The anchor is a verbatim substring starting at an
+    event/time expression, so code can cut the original prompt without rewriting."""
+    import re as _re
+    pat = _re.compile(r'(At(?: about)?\s+)(\d{1,2}):(\d{2}(?:\.\d+)?)')
+    out, seen = [], set()
+    for m in pat.finditer(text):
+        s = int(m.group(2)) * 60 + float(m.group(3))
+        if s < low:
+            continue
+        a = text[m.start():m.start() + 80].split('\n')[0].strip()
+        if not a or a in seen:
+            continue
+        seen.add(a)
+        out.append((s, a))
+    return out
+
+
+def segment_prompt(text, model=None, host=None):
+    """Choose the 14.0s overlap anchor with 9B, then cut the original prompt deterministically.
+    H3-MC uses a 17s window (17.2s on the 24fps grid); starting part2 at 14s gives
+    a 3.2s prompt-overlap before the 17.2s seam. Does not rewrite any action text.
+    Returns (part1, part2, plan)."""
+    model = model or "s1gnature/qwen3.5-uncensored:9b-q4_k_m"
+    host = host or "http://127.0.0.1:11435"
+    cands = _event_candidates(text)
+    if not cands:
+        raise ValueError("LLM segment failed: no time-coded event candidates")
+    listing = "\n".join(f"{i}: {s:.2f}s | {a}" for i, (s, a) in enumerate(cands))
+    content, _, dt = chat(
+        [{"role": "system", "content": SEG_SYS},
+         {"role": "user", "content": "候选（index: 时间, 文本）:\n" + listing}],
+        model=model, host=host, fmt="json", num_ctx=8192, num_predict=256, timeout=300,
+    )
+    plan = {"action": "segment", "seconds": round(dt, 2), "model": model}
+    try:
+        p = json.loads(content)
+        idx = int(p.get("index"))
+        if not (0 <= idx < len(cands)):
+            raise ValueError("index out of range")
+    except Exception as e:
+        raise ValueError("LLM segment JSON failed: %s | %s" % (e, content[:200]))
+    s, anchor = cands[idx]
+    if s < 13.5:
+        raise ValueError("LLM segment chose anchor %.2fs < 13.5s" % s)
+    if s > 14.5:
+        raise ValueError("LLM segment chose anchor %.2fs > 14.5s" % s)
+    pos = text.find(anchor)
+    if pos < 0 or text.count(anchor) != 1:
+        raise ValueError("LLM segment anchor not unique: %r" % anchor[:80])
+    part1, part2 = text[:pos], text[pos:]
+    if not part1.strip() or not part2.strip():
+        raise ValueError("LLM segment produced empty part")
+    plan.update({"cut_time": 14.0, "h3_window": 17.0, "seam_time": 17.2,
+                 "anchor": anchor, "anchor_seconds": s,
+                 "anchor_index": idx, "char_pos": pos, "part1_chars": len(part1),
+                 "part2_chars": len(part2), "candidates": len(cands)})
+    return part1, part2, plan
